@@ -1,0 +1,5 @@
+{
+  "name": "Intelligent Progressive Cavity Pump Design V3.4",
+  "description": "An AI-driven configurator for designing and specifying Progressive Cavity (PC) pumps. This advanced, module-based web application simplifies the complex process of configuring, validating, and generating detailed design specifications, culminating in a proposal for a CFD analysis.",
+  "requestFramePermissions": []
+}
