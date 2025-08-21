@@ -1,5 +1,5 @@
 import React, { useState, useCallback, useEffect } from 'react';
-import { AIStatus, FeasibilityStatus, PumpDesign, MaterialOption, GeometryResult, CloggingRiskLevel } from '../types';
+import { AIStatus, FeasibilityStatus, PumpDesign, MaterialOption, GeometryResult, CloggingRiskLevel, CfdProposalData, CadFile, ManufacturingParameters, SimulationCase } from '../types';
 import { geminiService } from '../services/geminiService';
 import { GEOMETRY_TYPES, INITIAL_FEASIBILITY_RESULT } from '../constants';
 import { ResultsCard } from './ResultsCard';
@@ -7,6 +7,10 @@ import { useToast } from '../contexts/ToastContext';
 import { useSession } from '../contexts/SessionContext';
 import { generatePdfSummary } from '../utils/pdfGenerator';
 import { PerformanceChart } from './PerformanceChart';
+import { CfdProposal } from './CfdProposal';
+import { CadGeneration } from './CadGeneration';
+import { Tabs, Tab } from './Tabs';
+import { Modal } from './Modal';
 
 // --- Helper Components (moved outside for performance) ---
 
@@ -159,53 +163,11 @@ const GeometryResultDisplay: React.FC<{ result: GeometryResult }> = ({ result })
     );
 };
 
-const PdfExportModal: React.FC<{
-    isOpen: boolean;
-    onClose: () => void;
-    pdfData: { doc: any; fileName: string } | null;
-}> = ({ isOpen, onClose, pdfData }) => {
-    if (!isOpen || !pdfData) return null;
-
-    const handleView = () => {
-        pdfData.doc.output('dataurlnewwindow');
-        onClose();
-    };
-
-    const handleDownload = () => {
-        pdfData.doc.save(pdfData.fileName);
-        onClose();
-    };
-
-    return (
-        <div className="fixed inset-0 bg-black/60 z-50 flex items-center justify-center p-4">
-            <div className="bg-white dark:bg-gray-800 rounded-lg shadow-xl w-full max-w-md">
-                <div className="p-5 border-b dark:border-gray-700">
-                    <h3 className="text-xl font-semibold">Export PDF Summary</h3>
-                    <p className="text-sm text-gray-500 dark:text-gray-400 mt-1">
-                        How would you like to access the generated report?
-                    </p>
-                </div>
-                <div className="p-6 space-y-4">
-                    <button onClick={handleView} className="btn-primary w-full text-lg">
-                        View in Browser
-                    </button>
-                    <button onClick={handleDownload} className="btn-secondary w-full text-lg">
-                        Download File
-                    </button>
-                </div>
-                <div className="p-4 bg-gray-50 dark:bg-gray-900/50 flex justify-end rounded-b-lg">
-                    <button onClick={onClose} className="btn-secondary">Cancel</button>
-                </div>
-            </div>
-        </div>
-    );
-};
-
 // --- Main Configurator Component ---
 
 export const Configurator: React.FC = () => {
     const { session, updateSession, setAiStatus } = useSession();
-    const { pumpDesign, feasibilityResult, geometryResult, designState, designName, designNotes, designVersion } = session;
+    const { pumpDesign, feasibilityResult, geometryResult, designState, designName, designNotes, designVersion, cfdProposal, selectedSimulations, simulationFiles, conceptualComponentFiles, manufacturingComponentFiles, manufacturingParameters } = session;
 
     const [fluidVariants, setFluidVariants] = useState<string[]>([]);
     const [materialRecommendations, setMaterialRecommendations] = useState<{stator: MaterialOption[], rotor: MaterialOption[]}>({stator: [], rotor: []});
@@ -215,11 +177,12 @@ export const Configurator: React.FC = () => {
     // Local loading states for buttons
     const [localAiStatus, setLocalAiStatus] = useState<{[key:string]: boolean}>({});
 
-    // PDF Modal State
-    const [isPdfModalOpen, setIsPdfModalOpen] = useState(false);
-    const [pdfData, setPdfData] = useState<{ doc: any; fileName: string } | null>(null);
+    // Modal State
+    const [modalState, setModalState] = useState<{isOpen: boolean, title: string, content: React.ReactNode, size: 'sm' | 'md' | 'lg' | 'xl' | '2xl' | '3xl' | '4xl' | '5xl' | '6xl' | '7xl'}>({isOpen: false, title: '', content: null, size: 'md'});
 
     const { showToast } = useToast();
+
+    const [activeTab, setActiveTab] = useState('results'); // State for active tab
     
     useEffect(() => {
         if(session.pumpDesign.fluidVariant) {
@@ -455,8 +418,22 @@ export const Configurator: React.FC = () => {
             }
             
             const { doc, fileName } = generatePdfSummary(session, chartImageDataUrl);
-            setPdfData({ doc, fileName });
-            setIsPdfModalOpen(true);
+            
+            const PdfContent = () => (
+                <div className="space-y-4">
+                    <p>Your PDF summary is ready.</p>
+                    <button onClick={() => doc.output('dataurlnewwindow')} className="btn-primary w-full">View in Browser</button>
+                    <button onClick={() => doc.save(fileName)} className="btn-secondary w-full">Download PDF</button>
+                </div>
+            );
+
+            setModalState({
+                isOpen: true,
+                title: 'Export PDF Summary',
+                content: <PdfContent />,
+                size: 'md'
+            });
+
         } catch (error) {
             console.error("PDF Generation Error: ", error);
             showToast('Failed to generate PDF.', 'error');
@@ -465,6 +442,108 @@ export const Configurator: React.FC = () => {
         }
     };
     
+    const handleDiscoverMoreAnalyses = useCallback(async (prompt: string) => {
+        setLocalAiStatus(prev => ({ ...prev, discoverAnalyses: true }));
+        setAiStatus(AIStatus.Processing);
+        try {
+            const newCases = await geminiService.discoverMoreAnalyses(prompt);
+            updateSession(prev => ({ selectedSimulations: [...prev.selectedSimulations, ...newCases] }));
+            setAiStatus(AIStatus.Success);
+            showToast('More analyses discovered.', 'success');
+        } catch (error) {
+            console.error("Error discovering more analyses:", error);
+            setAiStatus(AIStatus.Error);
+            showToast('Failed to discover more analyses.', 'error');
+        } finally {
+            setLocalAiStatus(prev => ({ ...prev, discoverAnalyses: false }));
+        }
+    }, [setAiStatus, showToast, updateSession]);
+
+    const handleGenerateCfdProposal = useCallback(async () => {
+        if (!geometryResult) {
+            showToast('Please calculate pump geometry first.', 'error');
+            return;
+        }
+        setLocalAiStatus(prev => ({ ...prev, cfdProposal: true }));
+        setAiStatus(AIStatus.Processing);
+        try {
+            const proposal = await geminiService.generateCfdProposal(geometryResult, pumpDesign);
+            updateSession({ cfdProposal: proposal });
+            setModalState({
+                isOpen: true,
+                title: 'CFD Proposal',
+                content: <CfdProposal proposal={proposal} onDiscoverMoreAnalyses={handleDiscoverMoreAnalyses} />,
+                size: '4xl'
+            });
+            setAiStatus(AIStatus.Success);
+            showToast('CFD Proposal generated.', 'success');
+        } catch (error) {
+            console.error("Error generating CFD proposal:", error);
+            setAiStatus(AIStatus.Error);
+            showToast('Failed to generate CFD proposal.', 'error');
+        } finally {
+            setLocalAiStatus(prev => ({ ...prev, cfdProposal: false }));
+        }
+    }, [geometryResult, pumpDesign, setAiStatus, showToast, updateSession, handleDiscoverMoreAnalyses]);
+
+    const handleGenerateSimulationGeometry = useCallback(async (includeExtensions: boolean, generateRotated: boolean, rotationSteps: number) => {
+        if (!selectedSimulations || selectedSimulations.length === 0) {
+            showToast('Please select simulations first.', 'error');
+            return;
+        }
+        setLocalAiStatus(prev => ({ ...prev, simulationGeometry: true }));
+        setAiStatus(AIStatus.Processing);
+        try {
+            const files = await geminiService.generateSimulationGeometry(selectedSimulations.map(s => s.title), includeExtensions, generateRotated, rotationSteps);
+            updateSession({ simulationFiles: files });
+            setModalState({
+                isOpen: true,
+                title: 'Simulation Geometry Files',
+                content: <CadGeneration files={files} />,
+                size: 'xl'
+            });
+            setAiStatus(AIStatus.Success);
+            showToast('Simulation geometry generated.', 'success');
+        } catch (error) {
+            console.error("Error generating simulation geometry:", error);
+            setAiStatus(AIStatus.Error);
+            showToast('Failed to generate simulation geometry.', 'error');
+        } finally {
+            setLocalAiStatus(prev => ({ ...prev, simulationGeometry: false }));
+        }
+    }, [selectedSimulations, setAiStatus, showToast, updateSession]);
+
+    const handleGenerateComponentGeometry = useCallback(async (isManufacturing: boolean) => {
+        if (!geometryResult) {
+            showToast('Please calculate pump geometry first.', 'error');
+            return;
+        }
+        setLocalAiStatus(prev => ({ ...prev, componentGeometry: true }));
+        setAiStatus(AIStatus.Processing);
+        try {
+            const { files, parameters } = await geminiService.generateComponentGeometry(pumpDesign, isManufacturing);
+            if (isManufacturing) {
+                updateSession({ manufacturingComponentFiles: files, manufacturingParameters: parameters });
+            } else {
+                updateSession({ conceptualComponentFiles: files });
+            }
+            setModalState({
+                isOpen: true,
+                title: isManufacturing ? 'Manufacturing CAD Files' : 'Conceptual CAD Files',
+                content: <CadGeneration files={files} manufacturingParameters={isManufacturing ? parameters : undefined} />,
+                size: 'xl'
+            });
+            setAiStatus(AIStatus.Success);
+            showToast('Component geometry generated.', 'success');
+        } catch (error) {
+            console.error("Error generating component geometry:", error);
+            setAiStatus(AIStatus.Error);
+            showToast('Failed to generate component geometry.', 'error');
+        } finally {
+            setLocalAiStatus(prev => ({ ...prev, componentGeometry: false }));
+        }
+    }, [geometryResult, pumpDesign, setAiStatus, showToast, updateSession]);
+
     const isLocked = designState === 'Validated';
     const canCalculateGeometry = feasibilityResult.status === FeasibilityStatus.Feasible && !isLocked;
     
@@ -475,13 +554,21 @@ export const Configurator: React.FC = () => {
     const selectedStatorRationale = materialRecommendations.stator.find(opt => opt.value === pumpDesign.statorMaterial)?.rationale;
     const selectedRotorRationale = materialRecommendations.rotor.find(opt => opt.value === pumpDesign.rotorMaterial)?.rationale;
 
+    const tabs: Tab[] = [
+        { id: 'results', label: 'Results & Analysis' },
+        { id: 'simulation', label: 'Simulation & Export' },
+    ];
+
     return (
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-8 items-start">
-             <PdfExportModal 
-                isOpen={isPdfModalOpen}
-                onClose={() => setIsPdfModalOpen(false)}
-                pdfData={pdfData}
-            />
+            <Modal
+                isOpen={modalState.isOpen}
+                onClose={() => setModalState(prev => ({...prev, isOpen: false}))}
+                title={modalState.title}
+                size={modalState.size}
+            >
+                {modalState.content}
+            </Modal>
 
             {/* --- Main Configuration Panel --- */}
             <div className="lg:col-span-2 space-y-6">
@@ -646,61 +733,90 @@ export const Configurator: React.FC = () => {
             {/* --- Sidebar Workflow Panel --- */}
              <div className="lg:col-span-1">
                 <div className="sticky top-24 space-y-6">
-                    <div className="bg-white dark:bg-gray-800 p-6 rounded-lg shadow-md">
-                        <h3 className="text-lg font-semibold mb-4 border-b pb-2 dark:border-gray-700">Design Feasibility</h3>
-                         <button onClick={handleCheckFeasibility} disabled={isLocked || localAiStatus.feasibility || !areMaterialsPopulated} className="btn-primary w-full mb-4">
-                            {localAiStatus.feasibility ? 'Checking...' : 'Check Feasibility with AI'}
-                        </button>
-                        <ResultsCard title="AI Assessment" status={feasibilityResult.status}>
-                            <p>{feasibilityResult.rationale}</p>
-                        </ResultsCard>
-                    </div>
+                    <Tabs tabs={tabs} activeTab={activeTab} setActiveTab={setActiveTab} />
+                    {activeTab === 'results' && (
+                        <div className="space-y-6">
+                            <div className="bg-white dark:bg-gray-800 p-6 rounded-lg shadow-md">
+                                <h3 className="text-lg font-semibold mb-4 border-b pb-2 dark:border-gray-700">Design Feasibility</h3>
+                                <button onClick={handleCheckFeasibility} disabled={isLocked || localAiStatus.feasibility || !areMaterialsPopulated} className="btn-primary w-full mb-4">
+                                    {localAiStatus.feasibility ? 'Checking...' : 'Check Feasibility with AI'}
+                                </button>
+                                <ResultsCard title="AI Assessment" status={feasibilityResult.status}>
+                                    <p>{feasibilityResult.rationale}</p>
+                                </ResultsCard>
+                            </div>
 
-                    <div className="bg-white dark:bg-gray-800 p-6 rounded-lg shadow-md">
-                        <h3 className="text-lg font-semibold mb-4 border-b pb-2 dark:border-gray-700">Pump Geometry & Performance</h3>
-                        <button onClick={handleCalculateGeometry} disabled={!canCalculateGeometry || localAiStatus.geometry} className="btn-primary w-full mb-4">
-                            {localAiStatus.geometry ? 'Calculating...' : 'Calculate Pump Geometry'}
-                        </button>
-                        {geometryResult ? (
-                            <>
-                                <GeometryResultDisplay result={geometryResult} />
-                                {session.performanceCurveData && (
-                                     <div className="mt-6 pt-4 border-t dark:border-gray-700">
-                                        <h4 className="font-semibold text-md mb-2 text-primary-600 dark:text-primary-400">Performance Curves</h4>
-                                        <PerformanceChart
-                                            data={session.performanceCurveData}
-                                            designPoint={{ flowRate: pumpDesign.flowRate, head: geometryResult.performance.calculatedHead }}
-                                        />
+                            <div className="bg-white dark:bg-gray-800 p-6 rounded-lg shadow-md">
+                                <h3 className="text-lg font-semibold mb-4 border-b pb-2 dark:border-gray-700">Pump Geometry & Performance</h3>
+                                <button onClick={handleCalculateGeometry} disabled={!canCalculateGeometry || localAiStatus.geometry} className="btn-primary w-full mb-4">
+                                    {localAiStatus.geometry ? 'Calculating...' : 'Calculate Pump Geometry'}
+                                </button>
+                                {geometryResult ? (
+                                    <>
+                                        <GeometryResultDisplay result={geometryResult} />
+                                        {session.performanceCurveData && (
+                                            <div className="mt-6 pt-4 border-t dark:border-gray-700">
+                                                <h4 className="font-semibold text-md mb-2 text-primary-600 dark:text-primary-400">Performance Curves</h4>
+                                                <PerformanceChart
+                                                    data={session.performanceCurveData}
+                                                    designPoint={{ flowRate: pumpDesign.flowRate, head: geometryResult.performance.calculatedHead }}
+                                                />
+                                            </div>
+                                        )}
+                                    </>
+                                ) : (
+                                    <div className="text-center p-4 bg-gray-50 dark:bg-gray-700/50 rounded-lg">
+                                        <p className="text-sm text-gray-500 dark:text-gray-400">Geometry and performance results will appear here after calculation.</p>
                                     </div>
                                 )}
-                            </>
-                        ) : (
-                             <div className="text-center p-4 bg-gray-50 dark:bg-gray-700/50 rounded-lg">
-                                <p className="text-sm text-gray-500 dark:text-gray-400">Geometry and performance results will appear here after calculation.</p>
-                             </div>
-                        )}
-                    </div>
-                     
-                     <div className="bg-white dark:bg-gray-800 p-6 rounded-lg shadow-md">
-                         <h3 className="text-lg font-semibold mb-4 border-b pb-2 dark:border-gray-700">Design Finalization</h3>
+                            </div>
+                        </div>
+                    )}
+                    {activeTab === 'simulation' && (
+                        <div className="space-y-6">
+                            <div className="bg-white dark:bg-gray-800 p-6 rounded-lg shadow-md">
+                                <h3 className="text-lg font-semibold mb-4 border-b pb-2 dark:border-gray-700">Simulation & CAD Export</h3>
+                                <div className="space-y-4">
+                                    <button onClick={handleGenerateCfdProposal} disabled={!geometryResult || localAiStatus.cfdProposal} className="btn-primary w-full">
+                                        {localAiStatus.cfdProposal ? 'Generating...' : 'View CFD Proposal'}
+                                    </button>
+                                    
+                                    <button onClick={() => handleGenerateComponentGeometry(false)} disabled={!geometryResult || localAiStatus.componentGeometry} className="btn-primary w-full">
+                                        {localAiStatus.componentGeometry ? 'Generating...' : 'View Conceptual CAD'}
+                                    </button>
+                                    
+                                    <button onClick={() => handleGenerateComponentGeometry(true)} disabled={!geometryResult || localAiStatus.componentGeometry} className="btn-primary w-full">
+                                        {localAiStatus.componentGeometry ? 'Generating...' : 'View Manufacturing CAD'}
+                                    </button>
+                                    
+                                    <button onClick={() => handleGenerateSimulationGeometry(false, false, 0)} disabled={!geometryResult || localAiStatus.simulationGeometry} className="btn-primary w-full">
+                                        {localAiStatus.simulationGeometry ? 'Generating...' : 'View Simulation Geometry'}
+                                    </button>
+                                </div>
+                            </div>
+                        </div>
+                    )}
+                    {/* Design Finalization (remains outside tabs, or could be a separate tab) */}
+                    <div className="bg-white dark:bg-gray-800 p-6 rounded-lg shadow-md">
+                        <h3 className="text-lg font-semibold mb-4 border-b pb-2 dark:border-gray-700">Design Finalization</h3>
                         <div className="space-y-4">
-                             <InputGroup label="Design Name">
+                            <InputGroup label="Design Name">
                                 <input type="text" value={designName} onChange={e => updateSession({ designName: e.target.value })} className={commonInputClasses} disabled={isLocked} placeholder="e.g., 'High-Viscosity Slurry Pump'"/>
                             </InputGroup>
                             <InputGroup label="Notes">
                                 <textarea value={designNotes} onChange={e => updateSession({ designNotes: e.target.value })} rows={3} className={commonInputClasses} disabled={isLocked} placeholder="Add any notes or observations about this design..."></textarea>
                             </InputGroup>
-                             <div className="flex flex-wrap gap-2">
-                               {isLocked ? (
+                            <div className="flex flex-wrap gap-2">
+                                {isLocked ? (
                                     <button onClick={handleReviseDesign} className="btn-secondary flex-grow">Revise Design</button>
-                               ) : (
+                                ) : (
                                     <button onClick={handleFinalizeDesign} disabled={!geometryResult} className="btn-primary flex-grow">Finalize & Lock Design</button>
-                               )}
-                               <button onClick={handlePreparePdf} disabled={!geometryResult || localAiStatus.pdf} className="btn-secondary flex-grow">
+                                )}
+                                <button onClick={handlePreparePdf} disabled={!geometryResult || localAiStatus.pdf} className="btn-secondary flex-grow">
                                     {localAiStatus.pdf ? 'Generating PDF...' : 'Export PDF Summary'}
                                 </button>
                             </div>
-                         </div>
+                        </div>
                     </div>
                 </div>
             </div>

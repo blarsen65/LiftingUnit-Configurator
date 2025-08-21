@@ -185,7 +185,7 @@ export interface DesignSession {
   geometryResult: GeometryResult | null;
   performanceCurveData?: PerformanceCurveData | null;
   cfdProposal: CfdProposalData | null;
-  selectedSimulations: string[];
+  selectedSimulations: SimulationCase[];
   simulationFiles: CadFile[] | null;
   conceptualComponentFiles: CadFile[] | null;
   manufacturingComponentFiles: CadFile[] | null;

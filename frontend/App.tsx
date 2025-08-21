@@ -37,7 +37,7 @@ const App: React.FC = () => {
           setUser(data.user);
         } else {
           setUser(null);
-        }c
+        }
       } catch (error) {
         console.error('Session check failed:', error);
         setUser(null);
